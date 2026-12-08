@@ -372,14 +372,14 @@ function drawRunner(ctx, x, ground, width, index, phase, running) {
 
 // The race uses metres in a right/up/forward coordinate system.
 class RaceMesh {
-  constructor() { this.vertices=[]; }
+  constructor(softLight=false,detail=2) { this.vertices=[]; this.softLight=softLight; this.detail=detail; }
   tri(a,b,c,color) {
     const ux=b[0]-a[0], uy=b[1]-a[1], uz=b[2]-a[2];
     const vx=c[0]-a[0], vy=c[1]-a[1], vz=c[2]-a[2];
     const nx=uy*vz-uz*vy, ny=uz*vx-ux*vz, nz=ux*vy-uy*vx;
     const length=Math.hypot(nx,ny,nz);
     if (length<1e-8) return;
-    const light=.86+(.14*Math.abs(ny)-.075*nx-.04*nz)/length;
+    const light=this.softLight ? 1 : .86+(.14*Math.abs(ny)-.075*nx-.04*nz)/length;
     const rgb=parseInt(color.slice(1),16);
     const r=Math.min(1,(rgb>>16)/255*light);
     const g=Math.min(1,((rgb>>8)&255)/255*light);
@@ -431,33 +431,73 @@ class RaceMesh {
       this.tri([x1,y1,z1],a[i],a[next],color);this.tri([x2,y2,z2],b[next],b[i],color);
     }
   }
-  finish() { return new Float32Array(this.vertices); }
+  finish() {
+    const mesh=new Float32Array(this.vertices);
+    if (this.softLight) paintPonyVertices(mesh);
+    return mesh;
+  }
 }
 
 const nearClip=.08, farClip=210, focalHeight=.86, horizon=.34;
-// Smooth normals let pigment pool at the curved edges of the runners.
+// Each cached pose holds a single set of smooth normals for both renderers.
+const meshNormals = new WeakMap();
+
 function watercolorNormals(mesh) {
-  const normals = new Float32Array(mesh.length / 2);
+  let normals = meshNormals.get(mesh);
+  if (normals) return normals;
+
+  const count = mesh.length / 6;
+  const sums = new Float32Array(count * 3);
+  const groups = new Uint32Array(count);
   const vertices = new Map();
-  const shared = new Array(mesh.length / 6);
   for (let i = 0; i < mesh.length; i += 18) {
     const ux = mesh[i+6] - mesh[i], uy = mesh[i+7] - mesh[i+1], uz = mesh[i+8] - mesh[i+2];
     const vx = mesh[i+12] - mesh[i], vy = mesh[i+13] - mesh[i+1], vz = mesh[i+14] - mesh[i+2];
     const x = uy*vz - uz*vy, y = uz*vx - ux*vz, z = ux*vy - uy*vx;
     const length = Math.hypot(x, y, z) || 1;
     for (let point = i; point < i+18; point += 6) {
-      const key = [mesh[point], mesh[point+1], mesh[point+2]].join();
-      let sum = vertices.get(key);
-      if (!sum) vertices.set(key, sum = [0, 0, 0]);
-      sum[0] += x/length; sum[1] += y/length; sum[2] += z/length;
-      shared[point/6] = sum;
+      // Merge coincident points to submillimetre precision. Three 16-bit axes
+      // fit in one exact number and cover the local pony mesh's ±8 metre bounds.
+      const key = Math.round(mesh[point]*4096) + 65536*Math.round(mesh[point+1]*4096) +
+        4294967296*Math.round(mesh[point+2]*4096);
+      let group = vertices.get(key);
+      if (group === undefined) {
+        group = vertices.size * 3;
+        vertices.set(key, group);
+      }
+      groups[point/6] = group;
+      sums[group] += x/length;
+      sums[group+1] += y/length;
+      sums[group+2] += z/length;
     }
   }
-  for (let i = 0; i < shared.length; i++) {
-    const [x,y,z] = shared[i], length = Math.hypot(x, y, z) || 1;
-    normals.set([x/length, y/length, z/length], i*3);
+  for (let i = 0; i < vertices.size * 3; i += 3) {
+    const length = Math.hypot(sums[i], sums[i+1], sums[i+2]) || 1;
+    sums[i] /= length;
+    sums[i+1] /= length;
+    sums[i+2] /= length;
   }
+  normals = new Float32Array(count * 3);
+  for (let i = 0; i < count; i++) {
+    const group = groups[i], index = i*3;
+    normals[index] = sums[group];
+    normals[index+1] = sums[group+1];
+    normals[index+2] = sums[group+2];
+  }
+  meshNormals.set(mesh, normals);
   return normals;
+}
+
+function paintPonyVertices(mesh) {
+  const normals=watercolorNormals(mesh);
+  for (let i=0, n=0; i<mesh.length; i+=6, n+=3) {
+    // Broad overhead light and a subdued cool shadow keep the watercolor finish matte.
+    const sky=.5+.5*normals[n+1];
+    const light=.82+.18*sky-.026*normals[n]+.024*normals[n+2];
+    mesh[i+3]=Math.min(1,mesh[i+3]*light*(.96+.04*sky));
+    mesh[i+4]=Math.min(1,mesh[i+4]*light*(.98+.02*sky));
+    mesh[i+5]=Math.min(1,mesh[i+5]*light);
+  }
 }
 
 function watercolorPaper() {
@@ -502,10 +542,14 @@ function gpuRenderer(gl) {
     precision mediump float;
     uniform sampler2D paper;
     uniform vec2 groundAnchor, paperScale;
-    uniform float turf, ink, coverage;
+    uniform float turf, ink, coverage, shadow;
     varying mediump vec3 shade, viewPosition, viewNormal;
     varying mediump vec2 groundUV, pigmentUV;
     void main() {
+      if (shadow>.5) {
+        gl_FragColor=vec4(vec3(.19,.24,.21)*shade.r,shade.r);
+        return;
+      }
       if (coverage<1.0 && texture2D(paper,gl_FragCoord.xy/128.0).r>coverage) discard;
       float fiber = texture2D(paper, gl_FragCoord.xy*paperScale).r-.5;
       vec3 painted = mix(shade, vec3(1.0,.963,.864), .105);
@@ -522,8 +566,8 @@ function gpuRenderer(gl) {
         painted += painted*pigment*.045;
         vec3 n = viewNormal / max(.001, length(viewNormal));
         float grazing = 1.0-abs(dot(n, normalize(viewPosition)));
-        float edge = smoothstep(.68,.995,grazing+fiber*.07);
-        painted = mix(painted, mix(painted,vec3(.26,.19,.22),.68), edge*.63);
+        float edge = smoothstep(.82,.995,grazing+fiber*.045);
+        painted *= mix(vec3(1.0),vec3(.67,.75,.86),edge);
       }
       float veil = smoothstep(32.0, 172.0, viewPosition.z);
       gl_FragColor = vec4(mix(painted,vec3(.83,.866,.735),veil*.62),1.0);
@@ -538,13 +582,14 @@ function gpuRenderer(gl) {
   gl.linkProgram(program);
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
   gl.useProgram(program);
-  const u = Object.fromEntries(["offset","turn","rotation","lens","eye","groundAnchor","paperScale","turf","ink","coverage"]
+  const u = Object.fromEntries(["offset","turn","rotation","lens","eye","groundAnchor","paperScale","turf","ink","coverage","shadow"]
     .map(name => [name, gl.getUniformLocation(program, name)]));
   const position = gl.getAttribLocation(program, "position");
   const color = gl.getAttribLocation(program, "color");
   const normal = gl.getAttribLocation(program, "normal");
   gl.enableVertexAttribArray(position); gl.enableVertexAttribArray(color);
   gl.enable(gl.DEPTH_TEST);
+  gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
   gl.clearColor(0, 0, 0, 0);
   const paper = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, paper);
@@ -595,7 +640,11 @@ function gpuRenderer(gl) {
         gl.uniform1f(u.turf, item.turf ? 1 : 0);
         gl.uniform1f(u.ink, item.ink ? 1 : 0);
         gl.uniform1f(u.coverage, item.coverage ?? 1);
+        const isShadow=mesh===hoofShadow;
+        gl.uniform1f(u.shadow,isShadow?1:0);
+        if(isShadow) { gl.enable(gl.BLEND); gl.depthMask(false); }
         gl.drawArrays(gl.TRIANGLES, 0, mesh.length/6);
+        if(isShadow) { gl.disable(gl.BLEND); gl.depthMask(true); }
       }
     },
     discard(mesh) {
@@ -622,11 +671,41 @@ function softwareRenderer(ctx) {
   }
   tile.putImageData(tileImage, 0, 0);
   const paper = ctx.createPattern(paperTile, "repeat");
-  const normals = new WeakMap();
   const mistColor = [.83,.866,.735];
   const paperColor = [1,.963,.864];
-  const inkColor = [.26,.19,.22];
+  const inkTone = [.67,.75,.86];
   const turfColor = [.13,.16,.081];
+  const plainFaces = new WeakMap(), inkedFaces = new WeakMap();
+
+  function prepareFaces(mesh, ink) {
+    const cache = ink ? inkedFaces : plainFaces;
+    let colors = cache.get(mesh);
+    if (colors) return colors;
+    const normal = ink ? watercolorNormals(mesh) : null;
+    colors = new Float32Array(mesh.length/18*6);
+    for (let i=0, k=0; i<mesh.length; i+=18, k+=6) {
+      for (let channel=0; channel<3; channel++) {
+        const offset=i+3+channel;
+        const shade=ink ? (mesh[offset]+mesh[offset+6]+mesh[offset+12])/3 : mesh[offset];
+        colors[k+channel]=shade*.895+paperColor[channel]*.105;
+      }
+      if (normal) {
+        const n=i/2;
+        const x=normal[n]+normal[n+3]+normal[n+6];
+        const y=normal[n+1]+normal[n+4]+normal[n+7];
+        const z=normal[n+2]+normal[n+5]+normal[n+8];
+        const length=Math.hypot(x,y,z) || 1;
+        colors[k+3]=x/length; colors[k+4]=y/length; colors[k+5]=z/length;
+      }
+    }
+    cache.set(mesh,colors);
+    return colors;
+  }
+
+  function paintChannel(painted, edge, veil, channel) {
+    const value = painted*(1-edge*(1-inkTone[channel]));
+    return Math.max(0,Math.min(255,Math.round(255*(value*(1-veil)+mistColor[channel]*veil))));
+  }
 
   function clip(points, limit, direction) {
     const result = [];
@@ -657,53 +736,65 @@ function softwareRenderer(ctx) {
       for (const item of items) {
         const mesh = item.mesh, angle = item.angle ?? 0;
         const yawCos = camera.cos, yawSin = camera.sin;
-        const cos = yawCos*Math.cos(angle) + yawSin*Math.sin(angle);
-        const sin = yawSin*Math.cos(angle) - yawCos*Math.sin(angle);
+        const itemCos = Math.cos(angle), itemSin = Math.sin(angle);
+        const cos = yawCos*itemCos + yawSin*itemSin;
+        const sin = yawSin*itemCos - yawCos*itemSin;
         const dx = (item.x ?? 0) - camera.x;
         const dz = (item.z ?? 0) - camera.z;
         const px = dx*yawCos - dz*yawSin, pz = dx*yawSin + dz*yawCos;
         const py = (item.y ?? 0) - camera.eye;
-        let outline = null;
-        if (item.ink) {
-          outline = normals.get(mesh);
-          if (!outline) normals.set(mesh, outline = watercolorNormals(mesh));
-        }
-        for (let i = 0; i < mesh.length; i += 18) {
+        const colors = prepareFaces(mesh,item.ink);
+        const layer = item.layer ?? 2;
+        const translucent = item.coverage < 1;
+        const alpha = translucent ? ","+item.coverage**2+")" : ")";
+        const colorStart = translucent ? "rgba(" : "rgb(";
+        for (let i=0, k=0; i<mesh.length; i+=18, k+=6) {
           const za = mesh[i]*sin + mesh[i+2]*cos + pz;
           const zb = mesh[i+6]*sin + mesh[i+8]*cos + pz;
           const zc = mesh[i+12]*sin + mesh[i+14]*cos + pz;
           const min = Math.min(za, zb, zc), max = Math.max(za, zb, zc);
           if (max < nearClip || min > farClip) continue;
-          let points = [
-            [mesh[i]*cos - mesh[i+2]*sin + px, mesh[i+1] + py, za],
-            [mesh[i+6]*cos - mesh[i+8]*sin + px, mesh[i+7] + py, zb],
-            [mesh[i+12]*cos - mesh[i+14]*sin + px, mesh[i+13] + py, zc]
-          ];
-          const [a,b,c] = points;
-          if (min < nearClip) points = clip(points, nearClip, 1);
-          if (max > farClip) points = clip(points, farClip, -1);
-          const screen = [];
-          let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity, depth = 0;
-          for (const [x,y,z] of points) {
-            const sx = originX + fx*x/z, sy = originY - f*y/z;
-            left = Math.min(left, sx); right = Math.max(right, sx);
-            top = Math.min(top, sy); bottom = Math.max(bottom, sy);
-            depth += z;
-            screen.push(sx, sy);
+          const ax=mesh[i]*cos-mesh[i+2]*sin+px, ay=mesh[i+1]+py;
+          const bx=mesh[i+6]*cos-mesh[i+8]*sin+px, by=mesh[i+7]+py;
+          const cx=mesh[i+12]*cos-mesh[i+14]*sin+px, cy=mesh[i+13]+py;
+          let screen, depth;
+          if (min>=nearClip && max<=farClip) {
+            // Reject the usual unclipped triangles before allocating screen points.
+            const x0=originX+fx*ax/za, x1=originX+fx*bx/zb, x2=originX+fx*cx/zc;
+            const y0=originY-f*ay/za, y1=originY-f*by/zb, y2=originY-f*cy/zc;
+            const left=Math.min(x0,x1,x2), right=Math.max(x0,x1,x2);
+            const top=Math.min(y0,y1,y2), bottom=Math.max(y0,y1,y2);
+            if (right<0 || left>width || bottom<0 || top>height || (right-left)*(bottom-top)<.14) continue;
+            screen=[x0,y0,x1,y1,x2,y2];
+            depth=(za+zb+zc)/3;
+          } else {
+            let points=[[ax,ay,za],[bx,by,zb],[cx,cy,zc]];
+            if (min<nearClip) points=clip(points,nearClip,1);
+            if (max>farClip) points=clip(points,farClip,-1);
+            screen=[];
+            let left=Infinity,right=-Infinity,top=Infinity,bottom=-Infinity;
+            depth=0;
+            for (const [x,y,z] of points) {
+              const sx=originX+fx*x/z, sy=originY-f*y/z;
+              left=Math.min(left,sx);right=Math.max(right,sx);
+              top=Math.min(top,sy);bottom=Math.max(bottom,sy);
+              depth+=z;
+              screen.push(sx,sy);
+            }
+            if (right<0 || left>width || bottom<0 || top>height || (right-left)*(bottom-top)<.14) continue;
+            depth/=points.length;
           }
-          if (right < 0 || left > width || bottom < 0 || top > height) continue;
-          if ((right-left)*(bottom-top) < .14) continue;
-          depth /= points.length;
-          let edge = 0;
-          if (outline) {
-            const n = i/2;
-            const nx = outline[n] + outline[n+3] + outline[n+6];
-            const ny = outline[n+1] + outline[n+4] + outline[n+7];
-            const nz = outline[n+2] + outline[n+5] + outline[n+8];
-            const vx = a[0]+b[0]+c[0], vy = a[1]+b[1]+c[1], vz = a[2]+b[2]+c[2];
-            const facing = ((nx*cos-nz*sin)*vx + ny*vy + (nx*sin+nz*cos)*vz) /
-              (Math.hypot(nx,ny,nz)*Math.hypot(vx,vy,vz) || 1);
-            edge = .43*smooth(.68, .995, 1-Math.abs(facing));
+          if(mesh===hoofShadow){
+            const opacity=(mesh[i+3]+mesh[i+9]+mesh[i+15])/3;
+            faces.push({screen,depth,layer,color:"rgba(48,61,54,"+opacity+")"});
+            continue;
+          }
+          let edge=0;
+          if (item.ink) {
+            const nx=colors[k+3], ny=colors[k+4], nz=colors[k+5];
+            const vx=ax+bx+cx, vy=ay+by+cy, vz=za+zb+zc;
+            const facing=((nx*cos-nz*sin)*vx+ny*vy+(nx*sin+nz*cos)*vz)/(Math.hypot(vx,vy,vz)||1);
+            edge=smooth(.82,.995,1-Math.abs(facing));
           }
           const veil = .62*smooth(32, 172, depth);
           let wash = 0;
@@ -712,13 +803,10 @@ function softwareRenderer(ctx) {
             const z = ((mesh[i+2]+mesh[i+8]+mesh[i+14])/3 + (item.z ?? 0))*.19;
             wash = grain[(Math.floor(z*128)&127)*128+(Math.floor(x*128)&127)]/255-.5;
           }
-          const rgb = [0,1,2].map(channel => {
-            const painted = mesh[i+3+channel]*.895 + paperColor[channel]*.105 + wash*turfColor[channel];
-            const pigmented = painted*(1-edge) + inkColor[channel]*edge;
-            return Math.max(0, Math.min(255, Math.round(255*(pigmented*(1-veil)+mistColor[channel]*veil))));
-          });
-          const color=item.coverage<1 ? "rgba("+rgb.join(",")+","+item.coverage**2+")" : "rgb("+rgb.join(",")+")";
-          faces.push({screen, depth, layer: item.layer ?? 2, color});
+          const red=paintChannel(colors[k]+wash*turfColor[0],edge,veil,0);
+          const green=paintChannel(colors[k+1]+wash*turfColor[1],edge,veil,1);
+          const blue=paintChannel(colors[k+2]+wash*turfColor[2],edge,veil,2);
+          faces.push({screen,depth,layer,color:colorStart+red+","+green+","+blue+alpha});
         }
       }
       faces.sort((a,b) => a.layer-b.layer || b.depth-a.depth);
@@ -737,7 +825,10 @@ function softwareRenderer(ctx) {
         ctx.globalCompositeOperation = "source-over";
       }
     },
-    discard(mesh) { normals.delete(mesh); }
+    discard(mesh) {
+      plainFaces.delete(mesh);
+      inkedFaces.delete(mesh);
+    }
   };
 }
 
@@ -1138,217 +1229,419 @@ function buildOvalSceneChunks() {
   return chunks;
 }
 
-function drawChibiHorse(pen, index, stride, moving) {
-  const { coat, mane, silk, pale } = entrants[index];
-  const colors = [
-    { shade:'#ddd2c9', muzzle:'#e8d9d6', hair:'#303343', lock:'#4b4c60', edge:'#507c9e', hoof:'#575062', ear:'#e9a8ac', bow:'#c74d5f', sheen:'#fff3e4' },
-    { shade:'#a8664b', muzzle:'#cf997e', hair:mane, lock:'#9b674c', edge:'#944a44', hoof:'#6c4b46', ear:'#cd9290', bow:'#ebae73', sheen:'#f5dcc7' },
-    { shade:'#4b5056', muzzle:'#7d7379', hair:mane, lock:'#4a5458', edge:'#536f66', hoof:'#464052', ear:'#aa858d', bow:'#d3af71', sheen:'#ebe8ce' },
-    { shade:'#bd9c6f', muzzle:'#e7c8a2', hair:mane, lock:'#ffebc3', edge:'#946e38', hoof:'#806652', ear:'#df9f90', bow:'#a7614b', sheen:'#fff0d4' }
-  ][index];
-  const phase = stride + index * 0.73;
-  const bounce = moving ? 0.028 * Math.cos(2 * phase - 0.35) : 0;
-  const nod = bounce + (moving ? 0.036 * Math.sin(phase + 0.6) : 0);
-  const bodyWidth = 1.10;
-  const body = (x, y, z) => [x, y + bounce - 0.077, z];
-  const face = (x, y, z) => [x, y + nod, z];
-  const resizeFace = ([x, y, z]) => [x * 1.24, 1.946 + (y - nod - 1.946) * 1.34 + nod, 0.90 + (z - 0.90) * 1.34];
-  const head = (x, y, z) => resizeFace(face(x, y, z));
-  const widen = ([x, y, z]) => [x * bodyWidth, y, z];
-  const tri = (a, b, c, color) => pen.tri(widen(a), widen(b), widen(c), color);
-  const quad = (a, b, c, d, color) => pen.quad(widen(a), widen(b), widen(c), widen(d), color);
-  const oval = (point, rx, ry, rz, color, sides, rings) =>
-    pen.ellipsoid(...widen(point), rx * bodyWidth, ry, rz, color, sides, rings);
-  const faceOval = (point, rx, ry, rz, color, sides, rings) =>
-    oval(point, rx * 1.24, ry * 1.34, rz * 1.34, color, sides, rings);
-  const faceSweep = (points, widths, depths, sides, fill, underside, cap) =>
-    sweep(points, widths, depths, sides, fill, underside, cap, resizeFace);
+const ponyBodySections = [
+  [-.87,.92,.02,.03], [-.80,.90,.29,.26], [-.63,.88,.414,.35],
+  [-.36,.88,.438,.365], [0,.88,.438,.365], [.27,.88,.43,.36],
+  [.45,.89,.365,.32], [.59,.91,.26,.25], [.67,.95,.025,.036]
+];
 
-  // Each point carries a width and a second radius perpendicular to the curve.
-  function sweep(points, widths, depths, sides, fill, underside = fill, cap = true, transform = point => point) {
-    const span = points.at(-1).map((value, axis) => value - points[0][axis]);
-    const axis = Math.abs(span[0]) > Math.hypot(span[1], span[2]) ? 2 : 0;
-    const rings = points.map((point, j) => {
-      const before = points[Math.max(0, j - 1)];
-      const after = points[Math.min(points.length - 1, j + 1)];
-      const delta = after.map((value, coordinate) => value - before[coordinate]);
-      const length = Math.hypot(...delta);
-      const direction = delta.map(value => value / length);
-      const projection = direction.map((value, coordinate) =>
-        Number(coordinate === axis) - direction[axis] * value);
-      const projectionLength = Math.hypot(...projection);
-      const across = projection.map(value => value / projectionLength);
-      const [x, y, z] = direction;
-      const [u, v, w] = across;
-      const vertical = [y * w - z * v, z * u - x * w, x * v - y * u];
-      return Array.from({ length:sides }, (_, i) => {
-        const angle = i * 2 * Math.PI / sides;
-        return transform(point.map((value, axis) =>
-          value + across[axis] * Math.cos(angle) * widths[j] + vertical[axis] * Math.sin(angle) * depths[j]));
-      });
-    });
-    for (let j = 1; j < rings.length; j++) {
-      for (let i = 0; i < sides; i++) {
-        const next = (i + 1) % sides;
-        const color = Math.sin((i + 0.5) * 2 * Math.PI / sides) < -0.53 ? underside : fill;
-        quad(rings[j - 1][i], rings[j - 1][next], rings[j][next], rings[j][i], color);
+function drawPonyBody(pen, index, stride, moving) {
+  const {coat, silk} = entrants[index];
+  const cycle = moving ? stride/(2*Math.PI)+index*.19 : 0;
+  const bob = moving ? .018 + .032*Math.cos(2*Math.PI*(cycle-.87)) - .013*Math.cos(4*Math.PI*(cycle-.14)) : 0;
+  const pitch = moving ? .075*Math.sin(2*Math.PI*(cycle-.04)) : 0;
+  const cos = Math.cos(pitch), sin = Math.sin(pitch);
+  const bodyPoint = ([x,y,z]) => [x, .9+bob+(y-.9)*cos+z*sin, z*cos-(y-.9)*sin];
+  const torso = {
+    detail:pen.detail,
+    tri(a,b,c,color) { pen.tri(bodyPoint(a),bodyPoint(b),bodyPoint(c),color); },
+    quad(a,b,c,d,color) { pen.quad(bodyPoint(a),bodyPoint(b),bodyPoint(c),bodyPoint(d),color); }
+  };
+  ponyLoft(torso, ponyBodySections, coat);
+
+  const hoof = ['#999aa5','#73564b','#4b4d57','#948268'][index];
+  const skin = (front, side, touchdown) => {
+    const phase = ((cycle-touchdown)%1+1)%1;
+    const stance = .39;
+    const reach = front ? .36 : .34;
+    // The hoof sweeps back through contact. Its arc continues smoothly through lift and return.
+    const swing = Math.max(0,(phase-stance)/(1-stance));
+    const rise = Math.sin(Math.PI*swing);
+    const lifted = moving ? (front?.263:.223)*rise**1.6 : 0;
+    const carry = (1-stance)*2*reach/stance;
+    const extension = !moving ? side*.045 : phase<stance
+      ? reach*(1-2*phase/stance)
+      : reach*(2*swing*swing*(3-2*swing)-1) - carry*swing*(1-swing)*(1-2*swing);
+    const roll = moving ? -.58*Math.sin(2*Math.PI*swing)*rise : 0;
+    const x = side*(front?.246:.267);
+    const baseZ = front ? .398 : -.558;
+    const top = bodyPoint([x*.87,front?.946:.959,front?.409:-.527]);
+    const root = bodyPoint([x,front?.660:.630,front?.348:-.436]);
+    const foot = [x+side*.014,.116+lifted,baseZ+extension];
+    const sway = front ? 0 : .024*rise;
+    root[2] += sway;
+    const joint = ponyLegJoint(root, foot, front);
+
+    const lerp = (a,b,t) => a.map((value,j)=>value+(b[j]-value)*t);
+    const radii = front ? [.161,.139,.123,.098,.093,.081,.078,.075,.073]
+      : [.188,.168,.136,.110,.099,.086,.083,.079,.075];
+    const centers = [
+      top, lerp(top,root,.54), root, lerp(root,joint,.61), joint,
+      lerp(joint,foot,.56), lerp(joint,foot,.67), lerp(joint,foot,.84), foot
+    ];
+    // The thin bands are rings in the coat mesh, so they bend with the pastern.
+    const band = index===0 ? '#83afcc' : silk;
+    const stripes = [coat,coat,coat,coat,coat,band,coat,band];
+    ponyLegLoft(pen, centers, radii, stripes, front);
+
+    const hoofCos=Math.cos(roll), hoofSin=Math.sin(roll);
+    const sole = [
+      [-.116,.084,.103], [-.106,.104,.123], [-.068,.103,.125],
+      [-.023,.092,.109], [.011,.071,.078]
+    ];
+    const hoofSides=ponyResolution(pen,10);
+    const rings=sole.map(([height,width,depth])=>Array.from({length:hoofSides},(_,i)=>{
+      const a=i*2*Math.PI/hoofSides, z=depth*Math.sin(a)+.026;
+      return [foot[0]+width*Math.cos(a),
+        Math.max(0,foot[1]+height*hoofCos+z*hoofSin),foot[2]+z*hoofCos-height*hoofSin];
+    }));
+    for (let i=1;i<rings.length;i++) {
+      const lower=rings[i-1], upper=rings[i];
+      for (let j=0;j<lower.length;j++) {
+        const next=(j+1)%lower.length;
+        pen.quad(lower[j],upper[j],upper[next],lower[next],hoof);
       }
     }
-    if (!cap) return;
-    for (let i = 1; i + 1 < sides; i++) {
-      tri(rings[0][0], rings[0][i + 1], rings[0][i], underside);
-      tri(rings.at(-1)[0], rings.at(-1)[i], rings.at(-1)[i + 1], fill);
+    const lower=rings[0], upper=rings.at(-1);
+    for(let j=1;j<lower.length-1;j++){
+      pen.tri(lower[0],lower[j],lower[j+1],hoof);
+      pen.tri(upper[0],upper[j+1],upper[j],hoof);
     }
-  }
+  };
 
-  sweep([
-    body(0, 1.02, -0.78), body(0, 1.02, -0.64), body(0, 0.99, -0.39),
-    body(0, 0.98, 0.05), body(0, 1.03, 0.40), body(0, 1.06, 0.59)
-  ], [0.13, 0.31, 0.385, 0.365, 0.32, 0.16], [0.15, 0.27, 0.34, 0.32, 0.31, 0.19], 10, coat, colors.shade);
-  sweep([
-    body(0, 1.04, 0.39), body(0, 1.23, 0.50), head(0, 1.45, 0.66), head(0, 1.58, 0.73)
-  ], [0.264, 0.235, 0.155, 0.119], [0.28, 0.238, 0.173, 0.116], 8, coat, colors.shade, false);
+  // Hind feet touch down first, then the forefeet. The final phase suspends all four.
+  skin(false,-1,0);
+  skin(false,1,.13);
+  skin(true,-1,.39);
+  skin(true,1,.52);
+  return {bob,pitch};
+}
 
-  // The blanket follows the barrel and leaves a colored border on both flanks.
-  function blanket(front, back, radius, depth, finish, paint) {
-    const rib = (z, angle) => body(radius * Math.sin(angle), 1.014 + depth * Math.cos(angle), z);
-    for (let i = 0; i < 12; i++) {
-      const left = finish * (2 * i / 12 - 1);
-      const right = finish * (2 * (i + 1) / 12 - 1);
-      const corner = angle => 0.045 * (Math.abs(angle) / finish) ** 4;
-      quad(rib(back + corner(left), left), rib(back + corner(right), right),
-        rib(front - corner(right), right), rib(front - corner(left), left), paint);
-    }
-  }
-  blanket(0.275, -0.49, 0.398, 0.355, 1.79, colors.edge);
-  blanket(0.250, -0.460, 0.405, 0.361, 1.72, index === 0 ? '#fffcf2' : pale);
-  const leather = index === 0 ? '#566d86' : '#644943';
-  oval(body(0, 1.375, -0.085), 0.237, 0.065, 0.301, leather, 8, 3);
-  oval(body(0, 1.404, -0.234), 0.209, 0.048, 0.089, silk, 7, 3);
-  oval(body(0, 1.412, 0.067), 0.177, 0.051, 0.088, colors.edge, 6, 2);
-  for (const side of [-1, 1]) {
-    const point = (y, z, x) => body(side * x, y, z);
-    quad(point(1.269, -0.001, 0.293), point(1.239, 0.037, 0.327),
-      point(1.005, 0.015, 0.401), point(1.000, -0.047, 0.401), silk);
-    oval(point(1.032, -0.012, 0.410), 0.014, 0.030, 0.031, '#c68951', 5, 2);
-    const patch = [
-      point(1.165, -0.257, 0.396), point(1.106, -0.203, 0.403),
-      point(1.044, -0.259, 0.409), point(1.106, -0.315, 0.403)
-    ];
-    quad(...patch, silk);
-    tri(point(1.142, -0.256, 0.401), point(1.107, -0.225, 0.406),
-      point(1.080, -0.274, 0.410), colors.sheen);
-  }
+function ponyLegJoint(root, foot, front) {
+  const dy=foot[1]-root[1], dz=foot[2]-root[2];
+  const length=Math.hypot(dy,dz);
+  // Keep slight flexion during extension and fold the lower leg while it is airborne.
+  const extended=front ? .579 : .568;
+  const span=Math.max(extended,length+.022);
+  const axis=length*(front?.48:.53);
+  const bend=Math.sqrt(Math.max(0,span*span-length*length))*(front?.36:-.41);
+  return [(root[0]+foot[0])/2,root[1]+dy/length*axis+dz/length*bend,
+    root[2]+dz/length*axis-dy/length*bend];
+}
 
-  // Offset all four hoof contacts and fold the knee and hock as each foot lifts.
-  for (const side of [-1, 1]) {
-    for (const front of [true, false]) {
-      const lane = side * (front ? 0.209 : 0.237);
-      const rootZ = front ? 0.407 : -0.487;
-      const timing = phase + (front ? 0 : 2.65) + (side > 0 ? 0.93 : 0);
-      const reach = moving ? Math.cos(timing) : side * 0.16;
-      const lift = moving ? Math.max(0, Math.sin(timing)) : 0;
-      const top = body(lane, front ? 1.068 : 1.035, rootZ);
-      const knee = body(lane + side * 0.025, (front ? 0.655 : 0.728) + 0.09 * lift,
-        rootZ + (front ? 0.015 : 0.134) + 0.14 * reach + 0.14 * lift);
-      const hock = [lane + side * 0.011, (front ? 0.352 : 0.437) + 0.18 * lift,
-        rootZ + (front ? -0.024 : -0.17) + 0.21 * reach - 0.08 * lift];
-      const toe = [lane + side * 0.014, 0.078 + 0.235 * lift, rootZ + 0.329 * reach - 0.071 * lift];
-      sweep([top, knee, hock, toe], [front ? 0.163 : 0.189, 0.111, 0.079, 0.071],
-        [front ? 0.173 : 0.208, 0.124, 0.086, 0.073], 6, coat, colors.shade, false);
-      const band = f => hock.map((value, axis) => value + (toe[axis] - value) * f);
-      sweep([band(0.51), band(0.72)], [0.087, 0.084], [0.092, 0.088], 6, silk, colors.edge, false);
-      oval([toe[0], toe[1], toe[2] + 0.024], 0.096, 0.078, 0.116, colors.hoof, 7, 3);
-    }
-  }
-
-  const sway = moving ? 0.072 * Math.sin(phase - 0.75) : 0;
-  const flick = moving ? 0.105 * Math.cos(phase) : 0;
-  const tail = (x, y, z) => body(x + sway, y + flick, z);
-  sweep([
-    body(0.025, 1.168, -0.685), tail(0.174, 1.204, -0.84), tail(0.318, 1.188, -0.977),
-    tail(0.427, 1.037, -1.095), tail(0.483, 0.816, -1.170), tail(0.470, 0.704, -1.213)
-  ], [0.081, 0.092, 0.115, 0.121, 0.094, 0.008],
-  [0.063, 0.089, 0.112, 0.118, 0.069, 0.008], 8, colors.hair, colors.lock);
-  const tailLine = [tail(0.246, 1.253, -0.951), tail(0.375, 1.161, -1.122),
-    tail(0.471, 1.024, -1.180), tail(0.512, 0.823, -1.234)];
-  for (let i = 1; i < tailLine.length; i++) {
-    const [x, y, z] = tailLine[i];
-    tri(tailLine[i - 1], [x + 0.023, y - 0.016, z], [x - 0.021, y + 0.016, z], colors.lock);
-  }
-  const ribbon = (dx, dy, dz) => tail(0.236 + dx, 1.257 + dy, -0.976 + dz);
-  sweep([tail(0.171, 1.212, -0.982), tail(0.205, 1.272, -0.974), tail(0.251, 1.297, -0.938),
-    tail(0.307, 1.269, -0.905)], [0.012, 0.023, 0.024, 0.015], [0.012, 0.021, 0.018, 0.012],
-  4, colors.bow, colors.bow, false);
-  oval(ribbon(0, 0, -0.051), 0.051, 0.040, 0.042, colors.bow, 6, 3);
-  for (const side of [-1, 1]) {
-    const fold = ribbon(side * 0.10, 0.044, -0.062);
-    quad(ribbon(0, -0.014, -0.072), ribbon(side * 0.13, -0.013, -0.079),
-      fold, ribbon(side * 0.104, 0.083, -0.052), colors.bow);
-    tri(ribbon(side * 0.024, 0.012, -0.084), ribbon(side * 0.108, 0.006, -0.088),
-      fold, '#9b4b58');
-    quad(ribbon(side * 0.012, -0.022, -0.081), ribbon(side * 0.045, -0.010, -0.082),
-      ribbon(side * 0.083, -0.144, -0.062), ribbon(side * 0.034, -0.109, -0.072), colors.bow);
-  }
-
-  faceOval(head(0, 1.539, 0.700), 0.275, 0.265, 0.292, coat, 12, 5);
-  faceOval(head(0, 1.376, 0.921), 0.218, 0.149, 0.209, colors.muzzle, 9, 4);
-  sweep([
-    body(-0.055, 1.306, 0.216), body(-0.059, 1.439, 0.323), head(-0.048, 1.614, 0.438),
-    head(-0.019, 1.753, 0.533), head(0.020, 1.806, 0.668)
-  ], [0.055, 0.113, 0.158, 0.151, 0.087], [0.054, 0.115, 0.131, 0.110, 0.041], 7,
-  colors.hair, colors.lock);
-  sweep([
-    head(-0.106, 1.796, 0.600), head(-0.094, 1.813, 0.729), head(-0.111, 1.769, 0.836),
-    head(-0.161, 1.696, 0.894), head(-0.209, 1.655, 0.888)
-  ], [0.042, 0.09, 0.082, 0.060, 0.006], [0.029, 0.053, 0.058, 0.044, 0.006], 6,
-  colors.hair, colors.lock);
-  faceSweep([face(0.053, 1.768, 0.520), face(0.094, 1.727, 0.488),
-    face(0.124, 1.598, 0.444), body(0.102, 1.487, 0.356)],
-  [0.035, 0.057, 0.044, 0.007], [0.025, 0.061, 0.050, 0.007], 4, colors.lock, colors.lock, false);
-
-  for (const side of [-1, 1]) {
-    faceSweep([face(side * 0.139, 1.723, 0.649), face(side * 0.164, 1.82, 0.674),
-      face(side * 0.171, 1.918, 0.713), face(side * 0.160, 1.946, 0.727)],
-    [0.068, 0.071, 0.049, 0.013], [0.062, 0.052, 0.029, 0.012], 6, coat, colors.shade, false);
-    quad(head(side * 0.127, 1.799, 0.719), head(side * 0.198, 1.817, 0.734),
-      head(side * 0.203, 1.888, 0.750), head(side * 0.148, 1.877, 0.752), colors.ear);
-    tri(head(side * 0.148, 1.877, 0.752), head(side * 0.203, 1.888, 0.750),
-      head(side * 0.165, 1.924, 0.750), colors.ear);
-
-    faceOval(head(side * 0.246, 1.579, 0.810), 0.054, 0.090, 0.081, '#2b2331', 8, 4);
-    faceOval(head(side * 0.290, 1.610, 0.845), 0.014, 0.022, 0.021, '#fff6de', 6, 2);
-    faceOval(head(side * 0.297, 1.552, 0.813), 0.008, 0.013, 0.013, '#b7807e', 5, 2);
-    faceOval(head(side * 0.133, 1.401, 1.066), 0.031, 0.022, 0.027, '#77585e', 5, 2);
-
-    faceSweep([face(side * 0.191, 1.743, 0.630), face(side * 0.257, 1.601, 0.681),
-      face(side * 0.256, 1.447, 0.790), face(side * 0.180, 1.409, 1.009)],
-    [0.022, 0.021, 0.022, 0.017], [0.020, 0.018, 0.019, 0.017], 4, silk, colors.edge);
-    faceOval(head(side * 0.245, 1.445, 0.843), 0.026, 0.026, 0.028, '#c48856', 5, 2);
-    faceSweep([face(side * 0.195, 1.341, 0.973), face(side * 0.171, 1.331, 1.030),
-      face(side * 0.132, 1.329, 1.074)],
-    [0.008, 0.008, 0.004], [0.007, 0.007, 0.004], 3, '#987782', '#987782', false);
-  }
-  faceSweep([face(-0.217, 1.424, 0.953), face(-0.147, 1.469, 1.034),
-    face(0, 1.477, 1.078), face(0.147, 1.469, 1.034), face(0.217, 1.424, 0.953)],
-  [0.019, 0.023, 0.024, 0.023, 0.019], [0.014, 0.016, 0.015, 0.016, 0.014], 4,
-  silk, colors.edge);
-  if (index === 0) {
-    const forehead = (x, y, offset) => head(x, y,
-      0.700 + 0.292 * Math.sqrt(1 - (x / 0.275) ** 2 - ((y - 1.539) / 0.265) ** 2) + offset);
-    const star = radius => Array.from({ length:10 }, (_, i) => {
-      const angle = i * Math.PI / 5;
-      const size = i % 2 === 0 ? radius : radius * 0.46;
-      return forehead(0.036 + Math.sin(angle) * size, 1.659 + Math.cos(angle) * size, 0.015);
+function ponyLegLoft(pen, centers, radii, colors, front) {
+  const sides=ponyResolution(pen,10);
+  const rings=centers.map((center,i)=>{
+    const [x,y,z]=center;
+    const before=centers[Math.max(0,i-1)];
+    const after=centers[Math.min(i+1,centers.length-1)];
+    const dy=after[1]-before[1], dz=after[2]-before[2];
+    const length=Math.hypot(dy,dz);
+    const radius=radii[i];
+    const depth=radius*(i<3 ? (front?1.17:1.27) : 1.05);
+    return Array.from({length:sides},(_,j)=>{
+      const a=j*2*Math.PI/sides;
+      const offset=depth*Math.sin(a)/length;
+      return [x+radius*Math.cos(a),y+dz*offset,z-dy*offset];
     });
-    const outside = star(0.083);
-    const inside = star(0.061);
-    const center = forehead(0.036, 1.659, 0.015);
-    for (let i = 0; i < outside.length; i++) {
-      const next = (i + 1) % outside.length;
-      quad(outside[i], inside[i], inside[next], outside[next], colors.edge);
-      tri(center, inside[next], inside[i], '#fffaf1');
+  });
+  for(let i=1;i<rings.length;i++){
+    for(let j=0;j<sides;j++){
+      const next=(j+1)%sides;
+      pen.quad(rings[i-1][j],rings[i-1][next],rings[i][next],rings[i][j],colors[i-1]);
     }
+  }
+}
+
+// A transverse section is [station, centre, half width, half depth].
+function ponySurface(pen, rings, color) {
+  for (let i=1;i<rings.length;i++) {
+    const a=rings[i-1], b=rings[i];
+    for (let j=0;j<a.length;j++) {
+      const k=(j+1)%a.length;
+      pen.quad(a[j],a[k],b[k],b[j],color);
+    }
+  }
+  for (const [ring,reverse] of [[rings[0],true],[rings.at(-1),false]]) {
+    const center=[0,1,2].map(axis=>ring.reduce((s,p)=>s+p[axis],0)/ring.length);
+    for(let j=0;j<ring.length;j++) {
+      const next=(j+1)%ring.length;
+      pen.tri(center,ring[reverse?next:j],ring[reverse?j:next],color);
+    }
+  }
+}
+
+function ponyRing(sides, point) {
+  return Array.from({length:sides},(_,j)=>point(j*2*Math.PI/sides));
+}
+
+function ponyResolution(pen, sides) {
+  return pen.detail===2 ? sides : Math.max(5,Math.round(sides*(pen.detail===1 ? .73 : .52)));
+}
+function ponyLoft(pen, sections, color, sides=16) {
+  sides=ponyResolution(pen,sides);
+  ponySurface(pen,sections.map(([z,y,w,h])=>
+    ponyRing(sides,t=>[w*Math.cos(t),y+h*Math.sin(t),z])),color);
+}
+
+function ponySection(sections,at) {
+  let j=1;
+  while(j<sections.length-1 && sections[j][0]<at) j++;
+  const a=sections[j-1],b=sections[j];
+  const t=Math.max(0,Math.min(1,(at-a[0])/(b[0]-a[0])));
+  return [1,2,3].map(k=>a[k]+(b[k]-a[k])*t);
+}
+
+function ponyVertical(pen,sections,color,sides) {
+  sides=ponyResolution(pen,sides);
+  ponySurface(pen,sections.map(([y,z,w,d])=>
+    ponyRing(sides,t=>[w*Math.sin(t),y,z+d*Math.cos(t)])),color);
+}
+
+// A tapered strand follows a curved centreline, with independent width and thickness.
+function ponyStrand(pen, sections, color, sides=9) {
+  sides=ponyResolution(pen,sides);
+  const rings=sections.map(([x,y,z,w,d],j)=>{
+    const a=sections[Math.max(j-1,0)], b=sections[Math.min(j+1,sections.length-1)];
+    const dx=b[0]-a[0],dy=b[1]-a[1],dz=b[2]-a[2],len=Math.hypot(dx,dy,dz);
+    const tx=dx/len,ty=dy/len,tz=dz/len, yz=Math.hypot(ty,tz);
+    const up=yz>.001 ? [yz,-tx*ty/yz,-tx*tz/yz] : [0,1,0];
+    const side=[ty*up[2]-tz*up[1],tz*up[0]-tx*up[2],tx*up[1]-ty*up[0]];
+    return ponyRing(sides,t=>[
+      x+w*Math.cos(t)*up[0]+d*Math.sin(t)*side[0],
+      y+w*Math.cos(t)*up[1]+d*Math.sin(t)*side[1],
+      z+w*Math.cos(t)*up[2]+d*Math.sin(t)*side[2]
+    ]);
+  });
+  ponySurface(pen,rings,color);
+}
+
+function ponyPen(pen,transform) {
+  return {
+    detail:pen.detail,
+    tri(a,b,c,color) { pen.tri(transform(a),transform(b),transform(c),color); },
+    quad(a,b,c,d,color) { pen.quad(transform(a),transform(b),transform(c),transform(d),color); }
+  };
+}
+
+const ponyFace = [
+  [.984,1.087,.075,.081],[1.004,1.093,.195,.165],[1.043,1.095,.274,.221],
+  [1.101,1.079,.315,.255],[1.173,1.039,.326,.277],[1.244,.980,.346,.298],
+  [1.335,.918,.378,.315],[1.431,.866,.395,.326],[1.514,.828,.392,.324],
+  [1.582,.806,.366,.307],[1.649,.790,.305,.263],[1.704,.777,.217,.186],
+  [1.733,.762,.107,.096],[1.741,.754,.025,.023]
+];
+function ponyFacePoint(y,t,lift=0) {
+  const [z,w,d]=ponySection(ponyFace,y);
+  return [(w+lift)*Math.sin(t),y,z+(d+lift)*Math.cos(t)];
+}
+
+function ponyDisc(pen,point,color,sides=15) {
+  sides=ponyResolution(pen,sides);
+  const center=point(0,0);
+  const edge=ponyRing(sides,a=>point(Math.cos(a),Math.sin(a)));
+  for(let j=0;j<sides;j++) pen.tri(center,edge[j],edge[(j+1)%sides],color);
+}
+
+function drawPonyHead(pen,index) {
+  const {coat,mane,silk}=entrants[index];
+  const gear=index===0?"#8cb9db":silk;
+  const piping=index===0?"#7296af":entrants[index].line;
+  const hair=index===0?"#404750":mane;
+  // Crown and muzzle share the same continuous surface as the painted facial details.
+  ponyVertical(pen,ponyFace,coat,26);
+  const face=ponyFacePoint;
+  function noseBand(at,height,t0,t1,color,offset,steps) {
+    steps=ponyResolution(pen,steps);
+    for(let j=0;j<steps;j++){
+      const a=t0+(t1-t0)*j/steps,b=t0+(t1-t0)*(j+1)/steps;
+      pen.quad(face(at(a)-height/2,a,offset),face(at(b)-height/2,b,offset),
+        face(at(b)+height/2,b,offset),face(at(a)+height/2,a,offset),color);
+    }
+  }
+  noseBand(a=>1.133+.055*Math.cos(a),.047,-Math.PI,Math.PI,piping,.005,32);
+  noseBand(a=>1.136+.055*Math.cos(a),.035,-Math.PI,Math.PI,gear,.011,32);
+  noseBand(a=>1.630+.015*Math.cos(a),.036,-1.69,1.69,gear,.010,18);
+  for(const side of [-1,1]){
+    // Both eyes and nostrils are painted onto the curved cheek, including the catchlights.
+    const patch=(y,angle,wr,hr,tilt,lift,color)=>
+      ponyDisc(pen,(u,v)=>face(y+v*hr+u*side*tilt,side*angle+u*wr,lift),color,18);
+    patch(1.408,.98,.221,.065,-.009,.006,piping);
+    patch(1.410,.98,.204,.060,-.009,.014,"#171b23");
+    patch(1.432,.917,.043,.015,0,.019,"#fffefa");
+    if(pen.detail===2) patch(1.386,1.049,.020,.006,0,.018,"#666c76");
+    patch(1.081,.52,.120,.033,.005,.007,"#a6afb5");
+    patch(1.082,.52,.087,.025,.006,.013,"#525760");
+    const cheek=[[1.150,1.39],[1.214,1.45],[1.309,1.53],[1.411,1.65],[1.506,1.78],[1.591,1.87],[1.654,1.91]];
+    for(let j=1;j<cheek.length;j++){
+      const [ya,a]=cheek[j-1],[yb,b]=cheek[j];
+      pen.quad(face(ya,side*a-.053,.009),face(ya,side*a+.053,.009),
+        face(yb,side*b+.053,.009),face(yb,side*b-.053,.009),gear);
+    }
+    const loop=(r,theta,off)=>face(1.147+r*.037*Math.sin(theta),
+      side*1.39+r*.098*Math.cos(theta),off);
+    for(let j=0;pen.detail>0 && j<12;j++){
+      const a=Math.PI*j/6,b=Math.PI*(j+1)/6;
+      pen.quad(loop(.70,a,.015),loop(1,a,.015),loop(1,b,.015),loop(.70,b,.015),"#a8bac5");
+    }
+    // The ears widen near the middle, with a curved inner ear facing the muzzle.
+    const ear=[
+      [1.600,.204,.747,.053,.050],[1.665,.216,.748,.075,.062],[1.741,.237,.753,.087,.063],
+      [1.819,.263,.763,.077,.054],[1.894,.291,.785,.053,.040],[1.954,.317,.815,.024,.022],
+      [1.969,.325,.824,.005,.008]
+    ];
+    const earPoint=(r,a,lift=0)=>[side*r[1]+(r[3]+lift)*Math.sin(a),r[0],r[2]+(r[4]+lift)*Math.cos(a)];
+    ponySurface(pen,ear.map(r=>ponyRing(ponyResolution(pen,12),a=>earPoint(r,a))),coat);
+    const inset=[.04,.63,.77,.60,.28,.04];
+    for(let j=1;j<inset.length;j++){
+      const a=ear[j],b=ear[j+1];
+      for(let k=0;k<4;k++){
+        const t0=k/2-1,t1=(k+1)/2-1;
+        pen.quad(earPoint(a,t0*inset[j-1],.004),earPoint(a,t1*inset[j-1],.004),
+          earPoint(b,t1*inset[j],.004),earPoint(b,t0*inset[j],.004),"#ddbec2");
+      }
+    }
+  }
+  if(index===0){
+    const star=(size,j,off)=>{
+      const a=j*Math.PI/5,r=j%2 ? .50 : 1;
+      return face(1.523+Math.cos(a)*r*.080*size,Math.sin(a)*r*.282*size,off);
+    };
+    const center=face(1.523,0,.018);
+    for(let j=0;j<10;j++){
+      pen.quad(star(.79,j,.015),star(1,j,.015),star(1,j+1,.015),star(.79,j+1,.015),piping);
+      pen.tri(center,star(.79,j,.018),star(.79,j+1,.018),"#fffefa");
+    }
+  }
+  // A parted forelock leaves a gap above the blaze, with narrow tapered tips.
+  for(const side of [-1,1]){
+    const outer=[
+      [.018,1.728,.766,.037,.031],[.076,1.746,.816,.073,.046],
+      [.140,1.728,.879,.082,.040],[.186,1.690,.942,.074,.034],
+      [.229,1.636,1.005,.054,.027],[.260,1.576,1.047,.022,.018],[.271,1.541,1.063,.004,.006]
+    ];
+    const inner=[
+      [.020,1.730,.780,.023,.024],[.054,1.742,.846,.047,.037],[.102,1.723,.924,.046,.034],
+      [.125,1.684,.989,.039,.030],[.149,1.638,1.042,.023,.022],[.162,1.605,1.073,.003,.006]
+    ];
+    for(const [lock,tone] of [[outer,hair],[inner,index===0?"#4d535d":mane]]){
+      ponyStrand(pen,lock.map(([x,y,z,w,d])=>[side*x,y+(side<0?.009:0),z,w,d]),tone,8);
+    }
+  }
+}
+
+function drawPonyTack(pen,index){
+  const {silk,pale}=entrants[index];
+  const barrel=(z,t,lift=0)=>{
+    const [y,w,h]=ponySection(ponyBodySections,z);
+    return [(w+lift)*Math.sin(t),y+(h+lift)*Math.cos(t),z];
+  };
+  function cloth(from,to,angle,lift,color){
+    const steps=ponyResolution(pen,20);
+    const stations=[0,.20,.69,1];
+    const edge=(u,t)=>{
+      const rounded=.056*Math.max(0,(Math.abs(t)/angle-.78)/.22)**2;
+      return barrel(from+rounded+u*(to-from-2*rounded),t,lift);
+    };
+    for(let j=0;j<steps;j++){
+      const a=angle*(2*j/steps-1),b=angle*(2*(j+1)/steps-1);
+      for(let k=1;k<stations.length;k++){
+        const u=stations[k-1],v=stations[k];
+        pen.quad(edge(u,a),edge(v,a),edge(v,b),edge(u,b),color);
+      }
+    }
+  }
+  // The girth wraps under the belly. The curved edge of the white cloth rests over it.
+  for(let j=0;j<30;j++){
+    const a=j*Math.PI/15,b=(j+1)*Math.PI/15;
+    pen.quad(barrel(.020,a,.012),barrel(.137,a,.012),barrel(.137,b,.012),barrel(.020,b,.012),silk);
+  }
+  cloth(-.489,.249,1.85,.019,index===0?"#88a7bf":silk);
+  cloth(-.474,.235,1.81,.026,index===0?"#fffcf7":pale);
+  // Embroidered katakana on the player cloth, in the same order on both flanks.
+  if(index===0 && pen.detail>0){
+    const strokes=[
+      [[.02,.63,.92,.63],[.26,.92,.26,.34],[.72,.92,.72,.37],[.72,.37,.44,.07]],
+      [[.10,.42,.52,.61],[.52,.61,.88,.93],[.53,.62,.53,.06]],
+      [[.36,.77,.27,.41],[.27,.41,.03,.13],[.61,.77,.89,.14]],
+      [[.31,.79,.28,.40],[.28,.40,.06,.12],[.58,.93,.58,.10],[.58,.10,.86,.32],[.86,.32,.98,.56]],
+      [[.04,.63,.91,.75],[.91,.75,.73,.44],[.34,.92,.34,.25],[.34,.25,.46,.13],[.46,.13,.89,.16]]
+    ];
+    for(const side of [-1,1]) for(let j=0;j<strokes.length;j++){
+      const patch=(u,v)=>barrel(-.119+side*(.057*(j-2)+.050*(u-.5)),side*(1.51-.166*v),.033);
+      for(const [x1,y1,x2,y2] of strokes[j]){
+        const l=Math.hypot(y2-y1,x2-x1),a=.055*(y2-y1)/l,b=.055*(x1-x2)/l;
+        pen.quad(patch(x1-a,y1-b),patch(x1+a,y1+b),patch(x2+a,y2+b),patch(x2-a,y2-b),"#4c6170");
+      }
+    }
+  }
+}
+
+function drawPonyTail(pen,index,stride,moving){
+  const {mane}=entrants[index];
+  const wave=moving?Math.sin(stride-.75):0,trail=moving?.13+.06*Math.cos(stride-.82):0;
+  const hair=index===0?"#434953":mane;
+  const sections=[
+    [0,1.075,-.736,.075,.059],[.006,1.121,-.839,.092,.075],[.017,1.089,-.938,.114,.086],
+    [.029,1.001,-1.026,.132,.094],[.038,.872,-1.085,.134,.092],[.043,.720,-1.124,.116,.077],
+    [.037,.571,-1.137,.097,.058],[.020,.443,-1.131,.072,.042],[-.006,.343,-1.110,.030,.022],
+    [-.022,.302,-1.098,.004,.004]
+  ];
+  const wind=([x,y,z,w,d],j)=>{
+    const t=j/(sections.length-1);
+    return [x+.076*t*t*wave,y+trail*1.02*t*t,z-trail*t,w,d];
+  };
+  ponyStrand(pen,sections.map(wind),hair,12);
+  const lock=sections.slice(2).map((r,k)=>{
+    const t=k/(sections.length-3),[x,y,z,w,d]=wind(r,k+2);
+    return [x+w*.77+.064*t,y+.105*t,z-.013-.025*t,.045*(1-t)+.004,d*.59+.004];
+  });
+  ponyStrand(pen,lock,index===0?"#545d69":mane,8);
+  if(pen.detail>0){
+    const second=sections.slice(2).map((r,k)=>{
+      const t=k/(sections.length-3),[x,y,z,w,d]=wind(r,k+2);
+      return [x-w*.68-.041*t,y+.067*t,z-.020-.024*t,.037*(1-t)+.003,.49*d+.004];
+    });
+    ponyStrand(pen,second,index===0?"#4d5560":mane,7);
+  }
+  const ribbon=index===0?"#de7b80":entrants[index].silk;
+  const root=[.018,1.192,-.914];
+  const bow=(x,y,z)=>[root[0]+x*1.42,root[1]+y*1.32+.42*z,root[2]-1.18*z];
+  for(const s of [-1,1]){
+    const tip=bow(s*.142,.041,.055),upper=bow(s*.105,.074,.039),lower=bow(s*.109,-.008,.031);
+    const knot=bow(s*.010,0,.032),fold=bow(s*.080,.031,.068);
+    pen.tri(knot,lower,fold,ribbon);pen.tri(fold,lower,tip,ribbon);
+    pen.tri(knot,fold,upper,ribbon);pen.tri(upper,fold,tip,ribbon);
+    pen.quad(bow(s*.016,-.005,.019),bow(s*.049,-.009,.019),
+      bow(s*.082,-.102,.074),bow(s*.041,-.085,.077),ribbon);
+  }
+  ponyStrand(pen,[[root[0]-.033,root[1],root[2]-.041,.027,.027],
+    [root[0],root[1]+.010,root[2]-.052,.033,.033],
+    [root[0]+.033,root[1]+.007,root[2]-.045,.025,.026]],ribbon,8);
+}
+
+function drawChibiHorse(pen,index,stride,moving) {
+  const {bob,pitch}=drawPonyBody(pen,index,stride,moving);
+  const c=Math.cos(pitch),s=Math.sin(pitch);
+  const body=ponyPen(pen,([x,y,z])=>[x,.9+bob+(y-.9)*c+z*s,z*c-(y-.9)*s]);
+  const {coat,mane}=entrants[index];
+  ponyVertical(body,[[.84,.370,.293,.276],[1.00,.393,.317,.305],[1.128,.438,.296,.293],
+    [1.238,.480,.258,.265],[1.340,.541,.229,.235],[1.439,.599,.202,.202],
+    [1.527,.655,.164,.172],[1.607,.700,.104,.116]],coat,18);
+  drawPonyTack(body,index);
+  drawPonyTail(body,index,stride+index*1.19,moving);
+  const nod=moving?.038*Math.sin(stride+index*1.19-.65):0,cn=Math.cos(nod),sn=Math.sin(nod);
+  const head=ponyPen(body,([x,y,z])=>[x,1.41+(y-1.41)*cn+(z-.60)*sn,.60+(z-.60)*cn-(y-1.41)*sn]);
+  drawPonyHead(head,index);
+  const hair=index===0?"#434953":mane;
+  const crest=[[0,1.715,.755,.125,.061],[-.025,1.718,.644,.145,.092],[-.055,1.660,.531,.137,.104],
+    [-.071,1.566,.460,.138,.103],[-.096,1.458,.355,.132,.092],[-.117,1.355,.261,.121,.076],
+    [-.130,1.291,.168,.073,.050],[-.146,1.248,.095,.010,.010]];
+  ponyStrand(body,crest,hair,11);
+  for(let j=0;j<3;j++){
+    const z=.50-.12*j,y=1.58-.106*j;
+    ponyStrand(body,[[-.12,y+.055,z,.057,.052],[-.16,y-.004,z-.027,.067,.049],
+      [-.198,y-.079,z-.055,.050,.037],[-.197,y-.157,z-.091,.006,.008]],hair,7);
   }
 }
 
@@ -1382,10 +1675,10 @@ function initSceneRenderer() {
   sceneRenderer=softwareRenderer(course.getContext("2d"));
 }
 
-function horseFrame(index,step) {
-  const key=index*32+step+1;
+function horseFrame(index,step,detail=2) {
+  const key=(detail*4+index)*32+step+1;
   if (!horseFrames.has(key)) {
-    const pen=new RaceMesh();
+    const pen=new RaceMesh(true,detail);
     drawChibiHorse(pen,index,step*Math.PI/8,step>=0);
     horseFrames.set(key,pen.finish());
   }
@@ -1417,17 +1710,21 @@ function visibleBounds(bounds,camera) {
   return Math.abs(side)<(depth+depthRadius)*slope+Math.abs(cos)*halfX+Math.abs(sin)*halfZ;
 }
 
+// A soft contact shadow darkens the existing grass. The red vertex channel stores opacity.
 const hoofShadow=(()=>{
-  const pen=new RaceMesh();
-  for (let ring=0;ring<2;ring++) {
-    const radius=ring===0 ? 1 : .72, y=.018+ring*.006;
-    for (let i=0;i<14;i++) {
-      const a=i*Math.PI/7,b=(i+1)*Math.PI/7;
-      pen.tri([.04,y,0],[.04+radius*.45*Math.cos(a),y,radius*1.06*Math.sin(a)],
-        [.04+radius*.45*Math.cos(b),y,radius*1.06*Math.sin(b)],ring===0?"#93ad72":"#819767");
+  const vertices=[];
+  const count=24;
+  const vertex=(r,a)=>[.025+.52*r*Math.cos(a),.019,-.015+1.12*r*Math.sin(a),
+    .31*(1-r*r)**2,0,0];
+  for(let j=0;j<count;j++){
+    const a=j*2*Math.PI/count,b=(j+1)*2*Math.PI/count;
+    for(let i=0;i<5;i++){
+      const r=i/5,R=(i+1)/5;
+      vertices.push(...vertex(r,a),...vertex(R,a),...vertex(R,b));
+      if(i>0) vertices.push(...vertex(r,a),...vertex(R,b),...vertex(r,b));
     }
   }
-  return pen.finish();
+  return new Float32Array(vertices);
 })();
 
 function mapPoint(distance) {
@@ -1485,7 +1782,9 @@ function drawTrack(race,phase) {
     const horse=race.horses[i];
     const pose=coursePose(horse.distance,horse.x);
     const dx=pose.x-camera.x,dz=pose.z-camera.z, depth=dx*camera.sin+dz*camera.cos;
-    if (depth < -1.5 || depth > farClip+1.5) continue;
+    const across=dx*camera.cos-dz*camera.sin;
+    if (depth < -1.6 || depth > farClip+1.6 ||
+        Math.abs(across)>(depth+1.6)*width/(2*focalHeight*height)+1.6) continue;
     const running=phase==="running" && !reducedMotion.matches && horse.finishTime===null;
     const step=running ? Math.floor(horse.distance*.40*8/Math.PI)%16 : -1;
     // Stipple a rival only when it passes directly between the camera and the white horse.
@@ -1494,7 +1793,9 @@ function drawTrack(race,phase) {
     const coverage=i && along<range-.6 && along>-.4 ?
       Math.max(.34,Math.min(1,(side-.50)/.85)) : 1;
     items.push({mesh:hoofShadow,x:pose.x,z:pose.z,angle:pose.angle,layer:1.5});
-    items.push({mesh:horseFrame(i,step),x:pose.x,z:pose.z,angle:pose.angle,ink:true,coverage,layer:2});
+    // Keep the near silhouette smooth and simplify features smaller than a screen pixel.
+    const detail=i===0 ? (useSoftware?1:2) : (useSoftware || depth>22 ? 0 : 1);
+    items.push({mesh:horseFrame(i,step,detail),x:pose.x,z:pose.z,angle:pose.angle,ink:true,coverage,layer:2});
   }
   sceneRenderer.paint(camera,items);
 }
