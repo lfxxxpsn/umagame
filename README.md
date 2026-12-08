@@ -4,7 +4,7 @@
 
 ## 遊玩
 
-在瀏覽器開啟 [index.html](./index.html)，點選「開始比賽」。程式、角色圖和賽道背景都內嵌在這一個檔案中，可離線遊玩。
+用手機開啟[線上版「星蹄短途盃」](https://lfxxxpsn.github.io/umagame/)，點選「開始比賽」。也可以下載 [index.html](./index.html) 後用瀏覽器開啟。程式、角色圖和賽道背景都內嵌在這一個檔案中，可離線遊玩。
 
 - 倒數後用「左移」與「右移」選線，桌面版可用 A、D。旁邊有馬時須先拉開距離，同線遇到前馬時可移線超車。
 - 按住衝刺鍵或空白鍵加速，放開回復體力。前 600 公尺內，放開衝刺並跟在同線前馬後方 2 至 18 公尺，可累積「末腳」。
@@ -21,4 +21,4 @@
 
 ## GitHub Pages
 
-遊戲入口位於儲存庫根目錄。發布時可在 **Settings → Pages** 選擇 **Deploy from a branch**，來源使用存放 `index.html` 的分支和 `/ (root)`。
+GitHub Pages 使用 **Deploy from a branch**，從 `main` 分支的根目錄發布。將新版 `index.html` 推送至 `main` 後，GitHub 會自動部署。
