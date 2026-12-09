@@ -298,13 +298,14 @@
 const LENGTH = 800;
 const racingLines = [-3.4,-1.7,0,1.7,3.4,5.1];
 const finalStretch = LENGTH-200;
+const launchStride = .18;
 function createRace() {
   return {
     horses: Array.from({length:4}, (_, i) => ({
-      distance:0, x:racingLines[[2,1,3,4][i]], finishTime:null, base:i===0 ? 29.7 : 30.3+Math.random()*1.35,
+      distance:0, stride:-launchStride, x:racingLines[[2,1,3,4][i]], finishTime:null, base:i===0 ? 29.7 : 30.3+Math.random()*1.35,
       rhythm:Math.random()*Math.PI*2, earlyPace:[0,2,0,-2.7][i]
     })),
-    stamina:100, reserve:0, line:2, queuedDirection:0, drafting:false, blocked:false, deniedUntil:0,
+    stamina:100, reserve:0, line:2, queuedDirection:0, heading:0, drafting:false, blocked:false, deniedUntil:0,
     exhausted:false, elapsed:0, done:false
   };
 }
@@ -331,7 +332,11 @@ function stepRace(race, dt, sprint) {
   if (race.done || dt <= 0) return;
   const player=race.horses[0], playerRunning=player.finishTime===null;
   const lateral=racingLines[race.line]-player.x;
-  if (playerRunning) player.x+=Math.sign(lateral)*Math.min(Math.abs(lateral),3.6*dt);
+  const sidestep=playerRunning ? Math.sign(lateral)*Math.min(Math.abs(lateral),3.6*dt) : 0;
+  player.x+=sidestep;
+  // Turn into a lane change and straighten gradually as the horse settles onto the new line.
+  const desiredHeading=Math.atan2(sidestep,player.base*dt);
+  race.heading+=(desiredHeading-race.heading)*(1-Math.exp(-14*dt));
   if (playerRunning && race.queuedDirection && Math.abs(player.x-racingLines[race.line])<=.001) {
     const direction=race.queuedDirection;
     race.queuedDirection=0;
@@ -372,6 +377,9 @@ function stepRace(race, dt, sprint) {
       if (room<moved) { moved=room;if (i===0) race.blocked=true; }
     }
     const remaining = LENGTH-horse.distance;
+    // Cadence follows ground speed after blocking and bend adjustments, independently of race timing.
+    const groundSpeed=Math.min(moved,remaining)*laneScale/dt;
+    horse.stride+=dt*2.12*Math.sqrt(groundSpeed/30);
     if (moved >= remaining) {
       const kickDistance=(speed+10.4)*kick;
       const boostDistance=kickDistance+(speed+6.2)*(boost-kick);
@@ -603,25 +611,33 @@ function watercolorPaper() {
 function gpuRenderer(gl) {
   const vertexSource = `
     attribute vec3 position, color, normal;
+    attribute vec3 nextPosition, nextColor, nextNormal;
+    uniform float poseBlend;
     uniform vec3 offset;
     uniform vec2 turn, rotation, lens;
     uniform float eye;
     varying mediump vec3 shade, viewPosition, viewNormal;
     varying mediump vec2 groundUV, pigmentUV;
     void main() {
-      vec3 world = vec3(position.x*rotation.x+position.z*rotation.y, position.y,
-                        position.z*rotation.x-position.x*rotation.y) + offset;
+      vec3 localPosition = position, localColor = color, localNormal = normal;
+      if (poseBlend > 0.0) {
+        localPosition = mix(position, nextPosition, poseBlend);
+        localColor = mix(color, nextColor, poseBlend);
+        localNormal = mix(normal, nextNormal, poseBlend);
+      }
+      vec3 world = vec3(localPosition.x*rotation.x+localPosition.z*rotation.y, localPosition.y,
+                        localPosition.z*rotation.x-localPosition.x*rotation.y) + offset;
       vec3 view = vec3(world.x*turn.x-world.z*turn.y, world.y-eye,
                        world.x*turn.y+world.z*turn.x);
       gl_Position = vec4(view.x*lens.x, view.y*lens.y+view.z*${1-2*horizon},
         view.z*${(farClip+nearClip)/(farClip-nearClip)}-${2*farClip*nearClip/(farClip-nearClip)}, view.z);
-      vec3 n = vec3(normal.x*rotation.x+normal.z*rotation.y, normal.y,
-                    normal.z*rotation.x-normal.x*rotation.y);
+      vec3 n = vec3(localNormal.x*rotation.x+localNormal.z*rotation.y, localNormal.y,
+                    localNormal.z*rotation.x-localNormal.x*rotation.y);
       viewNormal = vec3(n.x*turn.x-n.z*turn.y, n.y, n.x*turn.y+n.z*turn.x);
       viewPosition = view;
-      shade = color;
+      shade = localColor;
       groundUV = world.xz;
-      pigmentUV = position.xz + position.y*vec2(.57, .83);
+      pigmentUV = localPosition.xz + localPosition.y*vec2(.57, .83);
     }`;
   const fragmentSource = `
     precision mediump float;
@@ -667,11 +683,14 @@ function gpuRenderer(gl) {
   gl.linkProgram(program);
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
   gl.useProgram(program);
-  const u = Object.fromEntries(["offset","turn","rotation","lens","eye","groundAnchor","paperScale","turf","ink","coverage","shadow"]
+  const u = Object.fromEntries(["offset","turn","rotation","lens","eye","groundAnchor","paperScale","turf","ink","coverage","shadow","poseBlend"]
     .map(name => [name, gl.getUniformLocation(program, name)]));
   const position = gl.getAttribLocation(program, "position");
   const color = gl.getAttribLocation(program, "color");
   const normal = gl.getAttribLocation(program, "normal");
+  const nextPosition = gl.getAttribLocation(program, "nextPosition");
+  const nextColor = gl.getAttribLocation(program, "nextColor");
+  const nextNormal = gl.getAttribLocation(program, "nextNormal");
   gl.enableVertexAttribArray(position); gl.enableVertexAttribArray(color);
   gl.enable(gl.DEPTH_TEST);
   gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
@@ -683,6 +702,28 @@ function gpuRenderer(gl) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
 
   const buffers = new WeakMap();
+  let nextAttributesEnabled = false;
+
+  function bindMesh(mesh, positionAttribute, colorAttribute, normalAttribute, ink) {
+    let entry = buffers.get(mesh);
+    if (!entry) {
+      entry = { vertices: gl.createBuffer(), normals: null };
+      gl.bindBuffer(gl.ARRAY_BUFFER, entry.vertices);
+      gl.bufferData(gl.ARRAY_BUFFER, mesh, gl.STATIC_DRAW);
+      buffers.set(mesh, entry);
+    } else gl.bindBuffer(gl.ARRAY_BUFFER, entry.vertices);
+    gl.vertexAttribPointer(positionAttribute, 3, gl.FLOAT, false, 24, 0);
+    gl.vertexAttribPointer(colorAttribute, 3, gl.FLOAT, false, 24, 12);
+    if (ink) {
+      if (!entry.normals) {
+        entry.normals = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, entry.normals);
+        gl.bufferData(gl.ARRAY_BUFFER, watercolorNormals(mesh), gl.STATIC_DRAW);
+      } else gl.bindBuffer(gl.ARRAY_BUFFER, entry.normals);
+      gl.vertexAttribPointer(normalAttribute, 3, gl.FLOAT, false, 12, 0);
+    }
+  }
+
   return {
     paint(camera, items) {
       const width = gl.drawingBufferWidth, height = gl.drawingBufferHeight;
@@ -695,27 +736,23 @@ function gpuRenderer(gl) {
       for (const item of items) {
         const mesh = item.mesh;
         if (!mesh.length) continue;
-        let entry = buffers.get(mesh);
-        if (!entry) {
-          entry = { vertices: gl.createBuffer(), normals: null };
-          gl.bindBuffer(gl.ARRAY_BUFFER, entry.vertices);
-          gl.bufferData(gl.ARRAY_BUFFER, mesh, gl.STATIC_DRAW);
-          buffers.set(mesh, entry);
-        } else gl.bindBuffer(gl.ARRAY_BUFFER, entry.vertices);
-        gl.vertexAttribPointer(position, 3, gl.FLOAT, false, 24, 0);
-        gl.vertexAttribPointer(color, 3, gl.FLOAT, false, 24, 12);
-        if (item.ink) {
-          if (!entry.normals) {
-            entry.normals = gl.createBuffer();
-            gl.bindBuffer(gl.ARRAY_BUFFER, entry.normals);
-            gl.bufferData(gl.ARRAY_BUFFER, watercolorNormals(mesh), gl.STATIC_DRAW);
-          } else gl.bindBuffer(gl.ARRAY_BUFFER, entry.normals);
-          gl.enableVertexAttribArray(normal);
-          gl.vertexAttribPointer(normal, 3, gl.FLOAT, false, 12, 0);
-        } else {
+        const nextMesh = item.nextMesh;
+        const blending = !!item.ink && item.blend > 0 && nextMesh?.length === mesh.length;
+        bindMesh(mesh, position, color, normal, item.ink);
+        if (item.ink) gl.enableVertexAttribArray(normal);
+        else {
           gl.disableVertexAttribArray(normal);
           gl.vertexAttrib3f(normal, 0, 1, 0);
         }
+        if (blending !== nextAttributesEnabled) {
+          for (const attribute of [nextPosition, nextColor, nextNormal]) {
+            if (blending) gl.enableVertexAttribArray(attribute);
+            else gl.disableVertexAttribArray(attribute);
+          }
+          nextAttributesEnabled = blending;
+        }
+        if (blending) bindMesh(nextMesh, nextPosition, nextColor, nextNormal, true);
+        gl.uniform1f(u.poseBlend, blending ? item.blend : 0);
         const angle = item.angle ?? 0;
         gl.uniform3f(u.offset, (item.x ?? 0) - cameraX, item.y ?? 0,
           (item.z ?? 0) - cameraZ);
@@ -828,20 +865,37 @@ function softwareRenderer(ctx) {
         const dz = (item.z ?? 0) - camera.z;
         const px = dx*yawCos - dz*yawSin, pz = dx*yawSin + dz*yawCos;
         const py = (item.y ?? 0) - camera.eye;
-        const colors = prepareFaces(mesh,item.ink);
+        const nextMesh = item.nextMesh;
+        const blend = item.ink && item.blend > 0 && nextMesh?.length === mesh.length ? item.blend : 0;
+        const colors = prepareFaces(blend >= .5 ? nextMesh : mesh,item.ink);
         const layer = item.layer ?? 2;
         const translucent = item.coverage < 1;
         const alpha = translucent ? ","+item.coverage**2+")" : ")";
         const colorStart = translucent ? "rgba(" : "rgb(";
         for (let i=0, k=0; i<mesh.length; i+=18, k+=6) {
-          const za = mesh[i]*sin + mesh[i+2]*cos + pz;
-          const zb = mesh[i+6]*sin + mesh[i+8]*cos + pz;
-          const zc = mesh[i+12]*sin + mesh[i+14]*cos + pz;
+          let localAX=mesh[i], localAZ=mesh[i+2];
+          let localBX=mesh[i+6], localBZ=mesh[i+8];
+          let localCX=mesh[i+12], localCZ=mesh[i+14];
+          if (blend) {
+            localAX+=(nextMesh[i]-localAX)*blend;
+            localAZ+=(nextMesh[i+2]-localAZ)*blend;
+            localBX+=(nextMesh[i+6]-localBX)*blend;
+            localBZ+=(nextMesh[i+8]-localBZ)*blend;
+            localCX+=(nextMesh[i+12]-localCX)*blend;
+            localCZ+=(nextMesh[i+14]-localCZ)*blend;
+          }
+          const za=localAX*sin+localAZ*cos+pz;
+          const zb=localBX*sin+localBZ*cos+pz;
+          const zc=localCX*sin+localCZ*cos+pz;
           const min = Math.min(za, zb, zc), max = Math.max(za, zb, zc);
           if (max < nearClip || min > farClip) continue;
-          const ax=mesh[i]*cos-mesh[i+2]*sin+px, ay=mesh[i+1]+py;
-          const bx=mesh[i+6]*cos-mesh[i+8]*sin+px, by=mesh[i+7]+py;
-          const cx=mesh[i+12]*cos-mesh[i+14]*sin+px, cy=mesh[i+13]+py;
+          const ax=localAX*cos-localAZ*sin+px, bx=localBX*cos-localBZ*sin+px, cx=localCX*cos-localCZ*sin+px;
+          let ay=mesh[i+1]+py, by=mesh[i+7]+py, cy=mesh[i+13]+py;
+          if (blend) {
+            ay+=(nextMesh[i+1]-mesh[i+1])*blend;
+            by+=(nextMesh[i+7]-mesh[i+7])*blend;
+            cy+=(nextMesh[i+13]-mesh[i+13])*blend;
+          }
           let screen, depth;
           if (min>=nearClip && max<=farClip) {
             // Reject the usual unclipped triangles before allocating screen points.
@@ -1320,11 +1374,28 @@ const ponyBodySections = [
   [.45,.89,.365,.32], [.59,.91,.26,.25], [.67,.95,.025,.036]
 ];
 
-function drawPonyBody(pen, index, stride, moving) {
-  const {coat, silk} = entrants[index];
-  const cycle = moving ? stride/(2*Math.PI)+index*.19 : 0;
-  const bob = moving ? .018 + .032*Math.cos(2*Math.PI*(cycle-.87)) - .013*Math.cos(4*Math.PI*(cycle-.14)) : 0;
-  const pitch = moving ? .075*Math.sin(2*Math.PI*(cycle-.04)) : 0;
+// One gallop, sampled from touchdown. Each row gives fore/aft reach, lift and hoof angle.
+// The near-linear loaded stroke is followed by toe-off, a folded recovery, then extension.
+const foreStride = [
+  [ .395,0,0], [ .130,0,0], [-.135,0,0], [-.400,0,0],
+  [-.515,.114,-.77], [-.495,.229,-1.00], [-.398,.308,-1.14], [-.260,.352,-1.19],
+  [-.113,.372,-1.14], [ .045,.361,-1.04], [ .216,.332,-.87], [ .381,.291,-.61],
+  [ .520,.243,-.32], [ .600,.183,-.05], [ .621,.114,.11], [ .557,.045,.09]
+];
+const hindStride = [
+  [ .388,0,0], [ .179,0,0], [-.030,0,0], [-.239,0,0],
+  [-.448,0,0], [-.556,.097,-.64], [-.604,.189,-.89], [-.563,.263,-1.01],
+  [-.456,.304,-1.04], [-.306,.320,-.94], [-.143,.319,-.77], [ .021,.293,-.56],
+  [ .184,.240,-.32], [ .321,.171,-.10], [ .423,.105,.08], [ .462,.042,.11]
+];
+const strideSteps=foreStride.length;
+
+function drawPonyBody(pen,index,frame,moving) {
+  const {coat,silk}=entrants[index];
+  const angle=frame*2*Math.PI/strideSteps;
+  // The rump takes the landing first. The withers drop as the load passes to the forelegs.
+  const bob=moving ? .024+.055*Math.cos(angle+.82)+.009*Math.cos(2*angle+1.30) : 0;
+  const pitch=moving ? .090*Math.cos(angle-.55) : 0;
   const cos = Math.cos(pitch), sin = Math.sin(pitch);
   const bodyPoint = ([x,y,z]) => [x, .9+bob+(y-.9)*cos+z*sin, z*cos-(y-.9)*sin];
   const torso = {
@@ -1335,29 +1406,19 @@ function drawPonyBody(pen, index, stride, moving) {
   ponyLoft(torso, ponyBodySections, coat);
 
   const hoof = ['#999aa5','#73564b','#4b4d57','#948268'][index];
-  const skin = (front, side, touchdown) => {
-    const phase = ((cycle-touchdown)%1+1)%1;
-    const stance = .39;
-    const reach = front ? .36 : .34;
-    // The hoof sweeps back through contact. Its arc continues smoothly through lift and return.
-    const swing = Math.max(0,(phase-stance)/(1-stance));
-    const rise = Math.sin(Math.PI*swing);
-    const lifted = moving ? (front?.263:.223)*rise**1.6 : 0;
-    const carry = (1-stance)*2*reach/stance;
-    const extension = !moving ? side*.045 : phase<stance
-      ? reach*(1-2*phase/stance)
-      : reach*(2*swing*swing*(3-2*swing)-1) - carry*swing*(1-swing)*(1-2*swing);
-    const roll = moving ? -.58*Math.sin(2*Math.PI*swing)*rise : 0;
-    const x = side*(front?.246:.267);
-    const baseZ = front ? .398 : -.558;
-    const top = bodyPoint([x*.87,front?.946:.959,front?.409:-.527]);
-    const root = bodyPoint([x,front?.660:.630,front?.348:-.436]);
-    const foot = [x+side*.014,.116+lifted,baseZ+extension];
-    const sway = front ? 0 : .024*rise;
-    root[2] += sway;
-    const joint = ponyLegJoint(root, foot, front);
-
-    const lerp = (a,b,t) => a.map((value,j)=>value+(b[j]-value)*t);
+  function drawLeg(front,side,touchdown) {
+    const localFrame=(frame-touchdown+strideSteps)%strideSteps;
+    const path=front ? foreStride : hindStride;
+    const [reach,lift,roll]=moving ? path[localFrame] : [side*.045,0,0];
+    const x=side*(front ? .246 : .267);
+    const baseZ=front ? .398 : -.558;
+    const top=bodyPoint([x*.87,front ? .946 : .959,(front ? .409 : -.527)+reach*.11]);
+    // Swing the shoulder and stifle with the hoof so extension does not stretch a fixed leg.
+    const root=bodyPoint([x,(front ? .660 : .630)+lift*.15,
+      (front ? .348 : -.436)+reach*(front ? .43 : .34)]);
+    const foot=[x+side*(.014+.038*lift),.116+lift,baseZ+reach];
+    const joint=ponyLegJoint(root,foot,front,lift);
+    const lerp=(a,b,t)=>a.map((value,j)=>value+(b[j]-value)*t);
     const radii = front ? [.161,.139,.123,.098,.093,.081,.078,.075,.073]
       : [.188,.168,.136,.110,.099,.086,.083,.079,.075];
     const centers = [
@@ -1392,26 +1453,27 @@ function drawPonyBody(pen, index, stride, moving) {
       pen.tri(lower[0],lower[j],lower[j+1],hoof);
       pen.tri(upper[0],upper[j+1],upper[j],hoof);
     }
-  };
+  }
 
-  // Hind feet touch down first, then the forefeet. The final phase suspends all four.
-  skin(false,-1,0);
-  skin(false,1,.13);
-  skin(true,-1,.39);
-  skin(true,1,.52);
+  // Right-lead transverse gallop. The last forefoot leaves the ground on frame 12.
+  drawLeg(false,-1,0);
+  drawLeg(false,1,3);
+  drawLeg(true,-1,6);
+  drawLeg(true,1,9);
   return {bob,pitch};
 }
 
-function ponyLegJoint(root, foot, front) {
+function ponyLegJoint(root,foot,front,lift) {
   const dy=foot[1]-root[1], dz=foot[2]-root[2];
   const length=Math.hypot(dy,dz);
-  // Keep slight flexion during extension and fold the lower leg while it is airborne.
-  const extended=front ? .579 : .568;
-  const span=Math.max(extended,length+.022);
-  const axis=length*(front?.48:.53);
-  const bend=Math.sqrt(Math.max(0,span*span-length*length))*(front?.36:-.41);
-  return [(root[0]+foot[0])/2,root[1]+dy/length*axis+dz/length*bend,
-    root[2]+dz/length*axis-dy/length*bend];
+  const fraction=front ? .48 : .53;
+  // The carpus folds forward, the hock backward. Keep a small bend under load.
+  const span=front ? .59 : .58;
+  const slack=Math.sqrt(Math.max(0,span*span-length*length));
+  const fold=Math.min(1,lift/.29);
+  const bend=(front ? 1 : -1)*(.024+slack*(.095+.29*fold));
+  return [(root[0]+foot[0])/2,root[1]+dy*fraction+dz/length*bend,
+    root[2]+dz*fraction-dy/length*bend];
 }
 
 function ponyLegLoft(pen, centers, radii, colors, front) {
@@ -1664,7 +1726,8 @@ function drawPonyTack(pen,index){
 
 function drawPonyTail(pen,index,stride,moving){
   const {mane}=entrants[index];
-  const wave=moving?Math.sin(stride-.75):0,trail=moving?.13+.06*Math.cos(stride-.82):0;
+  // The base follows the pelvis. Motion reaches the ends of the hair a little later.
+  const trail=moving ? .165 : 0;
   const hair=index===0?"#434953":mane;
   const sections=[
     [0,1.075,-.736,.075,.059],[.006,1.121,-.839,.092,.075],[.017,1.089,-.938,.114,.086],
@@ -1674,7 +1737,10 @@ function drawPonyTail(pen,index,stride,moving){
   ];
   const wind=([x,y,z,w,d],j)=>{
     const t=j/(sections.length-1);
-    return [x+.076*t*t*wave,y+trail*1.02*t*t,z-trail*t,w,d];
+    const lag=stride-t*1.5;
+    const sway=moving ? .070*Math.sin(lag-.6) : 0;
+    const flutter=moving ? .066*Math.cos(lag+.9) : 0;
+    return [x+sway*t*t,y+(trail+flutter)*t*t,z-trail*t+.5*flutter*t*t,w,d];
   };
   ponyStrand(pen,sections.map(wind),hair,12);
   const lock=sections.slice(2).map((r,k)=>{
@@ -1705,27 +1771,37 @@ function drawPonyTail(pen,index,stride,moving){
     [root[0]+.033,root[1]+.007,root[2]-.045,.025,.026]],ribbon,8);
 }
 
-function drawChibiHorse(pen,index,stride,moving) {
-  const {bob,pitch}=drawPonyBody(pen,index,stride,moving);
+function drawChibiHorse(pen,index,step) {
+  const moving=step>=0;
+  const frame=moving ? (step+index*3)%strideSteps : 0;
+  const stride=frame*2*Math.PI/strideSteps;
+  const {bob,pitch}=drawPonyBody(pen,index,frame,moving);
   const c=Math.cos(pitch),s=Math.sin(pitch);
   const body=ponyPen(pen,([x,y,z])=>[x,.9+bob+(y-.9)*c+z*s,z*c-(y-.9)*s]);
   const {coat,mane}=entrants[index];
-  ponyVertical(body,[[.84,.370,.293,.276],[1.00,.393,.317,.305],[1.128,.438,.296,.293],
+  const reach=moving ? .053*Math.cos(stride-2.35) : 0;
+  const rise=moving ? .027*Math.cos(stride-.22) : 0;
+  const neck=ponyPen(body,([x,y,z])=>{
+    const weight=Math.max(0,Math.min(1,(y-1.05)/.40));
+    return [x,y+rise*weight,z+reach*weight];
+  });
+  ponyVertical(neck,[[.84,.370,.293,.276],[1.00,.393,.317,.305],[1.128,.438,.296,.293],
     [1.238,.480,.258,.265],[1.340,.541,.229,.235],[1.439,.599,.202,.202],
     [1.527,.655,.164,.172],[1.607,.700,.104,.116]],coat,18);
   drawPonyTack(body,index);
-  drawPonyTail(body,index,stride+index*1.19,moving);
-  const nod=moving?.038*Math.sin(stride+index*1.19-.65):0,cn=Math.cos(nod),sn=Math.sin(nod);
-  const head=ponyPen(body,([x,y,z])=>[x,1.41+(y-1.41)*cn+(z-.60)*sn,.60+(z-.60)*cn-(y-1.41)*sn]);
+  drawPonyTail(body,index,stride,moving);
+  const nod=moving ? .052*Math.cos(stride-1.16) : 0;
+  const cn=Math.cos(nod),sn=Math.sin(nod);
+  const head=ponyPen(body,([x,y,z])=>[x,1.41+rise+(y-1.41)*cn+(z-.60)*sn,.60+reach+(z-.60)*cn-(y-1.41)*sn]);
   drawPonyHead(head,index);
   const hair=index===0?"#434953":mane;
   const crest=[[0,1.715,.755,.125,.061],[-.025,1.718,.644,.145,.092],[-.055,1.660,.531,.137,.104],
     [-.071,1.566,.460,.138,.103],[-.096,1.458,.355,.132,.092],[-.117,1.355,.261,.121,.076],
     [-.130,1.291,.168,.073,.050],[-.146,1.248,.095,.010,.010]];
-  ponyStrand(body,crest,hair,11);
+  ponyStrand(neck,crest,hair,11);
   for(let j=0;j<3;j++){
     const z=.50-.12*j,y=1.58-.106*j;
-    ponyStrand(body,[[-.12,y+.055,z,.057,.052],[-.16,y-.004,z-.027,.067,.049],
+    ponyStrand(neck,[[-.12,y+.055,z,.057,.052],[-.16,y-.004,z-.027,.067,.049],
       [-.198,y-.079,z-.055,.050,.037],[-.197,y-.157,z-.091,.006,.008]],hair,7);
   }
 }
@@ -1761,13 +1837,29 @@ function initSceneRenderer() {
 }
 
 function horseFrame(index,step,detail=2) {
-  const key=(detail*4+index)*32+step+1;
+  const key=(detail*4+index)*(strideSteps+1)+step+1;
   if (!horseFrames.has(key)) {
     const pen=new RaceMesh(true,detail);
-    drawChibiHorse(pen,index,step*Math.PI/8,step>=0);
+    drawChibiHorse(pen,index,step);
     horseFrames.set(key,pen.finish());
   }
   return horseFrames.get(key);
+}
+
+// Interpolate immutable poses on the GPU or in the Canvas projection, sharing the same phase.
+function horsePose(index,detail,stride) {
+  if (stride<0) {
+    const mesh=horseFrame(index,-1,detail);
+    if (stride<=-launchStride) return {mesh};
+    return {mesh,nextMesh:horseFrame(index,0,detail),blend:1+stride/launchStride};
+  }
+  const cursor=(stride%1)*strideSteps;
+  const step=Math.floor(cursor);
+  return {
+    mesh:horseFrame(index,step,detail),
+    nextMesh:horseFrame(index,(step+1)%strideSteps,detail),
+    blend:cursor-step
+  };
 }
 
 function chaseCamera(player,width,height) {
@@ -1871,16 +1963,17 @@ function drawTrack(race,phase) {
     if (depth < -1.6 || depth > farClip+1.6 ||
         Math.abs(across)>(depth+1.6)*width/(2*focalHeight*height)+1.6) continue;
     const running=phase==="running" && !reducedMotion.matches && horse.finishTime===null;
-    const step=running ? Math.floor(horse.distance*.40*8/Math.PI)%16 : -1;
     // Stipple a rival only when it passes directly between the camera and the white horse.
     const along=(dx*eyeX+dz*eyeZ)/range;
     const side=Math.abs(dx*eyeZ-dz*eyeX)/range;
     const coverage=i && along<range-.6 && along>-.4 ?
       Math.max(.34,Math.min(1,(side-.50)/.85)) : 1;
-    items.push({mesh:hoofShadow,x:pose.x,z:pose.z,angle:pose.angle,layer:1.5});
+    const angle=pose.angle+(i===0 && running ? race.heading : 0);
+    items.push({mesh:hoofShadow,x:pose.x,z:pose.z,angle,layer:1.5});
     // Keep the near silhouette smooth and simplify features smaller than a screen pixel.
     const detail=i===0 ? (useSoftware?1:2) : (useSoftware || depth>22 ? 0 : 1);
-    items.push({mesh:horseFrame(i,step,detail),x:pose.x,z:pose.z,angle:pose.angle,ink:true,coverage,layer:2});
+    const gait=horsePose(i,detail,running ? horse.stride : -1);
+    items.push({...gait,x:pose.x,z:pose.z,angle,ink:true,coverage,layer:2});
   }
   sceneRenderer.paint(camera,items);
 }
